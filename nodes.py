@@ -1544,6 +1544,125 @@ def _keep_largest_mask_components(mask: torch.Tensor) -> tuple[torch.Tensor, dic
     return result, summary
 
 
+def _extract_face_keypoints_from_dwposes(dwposes: Any, frame_index: int, person_index: int = 0, width: int = 0, height: int = 0) -> Optional[torch.Tensor]:
+    """Extract face keypoints from a DWPose dict for a given frame.
+
+    Tries ``faces`` first (68-point or 70-point landmarks).  If face keypoints
+    are all-zero or missing, falls back to head-region body keypoints
+    (nose / eyes / ears) from ``bodies.candidate``.
+
+    Returns a [N, 2] tensor in pixel coordinates, or None if nothing usable.
+    """
+    import numpy as np
+
+    if dwposes is None:
+        return None
+
+    poses = None
+    if isinstance(dwposes, dict):
+        poses = dwposes.get("poses")
+    elif isinstance(dwposes, (list, tuple)):
+        poses = dwposes
+    if poses is None or frame_index >= len(poses):
+        return None
+    frame_data = poses[frame_index]
+    if not isinstance(frame_data, dict):
+        return None
+
+    face_kpts = None
+    faces = frame_data.get("faces")
+    if faces is not None:
+        faces_np = np.array(faces, dtype=np.float32) if not isinstance(faces, np.ndarray) else faces.astype(np.float32)
+        if faces_np.ndim == 3:
+            if person_index < faces_np.shape[0]:
+                face_kpts = faces_np[person_index]
+        elif faces_np.ndim == 2:
+            face_kpts = faces_np
+        if face_kpts is not None and face_kpts.shape[0] >= 3:
+            pts_tensor = torch.from_numpy(face_kpts.copy())
+            if width > 0 and height > 0 and pts_tensor.max().item() <= 1.5:
+                pts_tensor[:, 0] *= width
+                pts_tensor[:, 1] *= height
+            valid = torch.norm(pts_tensor, dim=-1) > 1.0
+            if valid.sum().item() >= 3:
+                return pts_tensor[valid]
+
+    bodies = frame_data.get("bodies")
+    if bodies is not None and isinstance(bodies, dict):
+        candidate = bodies.get("candidate")
+        if candidate is not None:
+            cand_np = np.array(candidate, dtype=np.float32) if not isinstance(candidate, np.ndarray) else candidate.astype(np.float32)
+            if cand_np.ndim == 2 and cand_np.shape[0] >= 18:
+                head_indices = [0, 14, 15, 16, 17]
+                head_pts = cand_np[head_indices]
+                pts_tensor = torch.from_numpy(head_pts.copy())
+                if width > 0 and height > 0 and pts_tensor.max().item() <= 1.5:
+                    pts_tensor[:, 0] *= width
+                    pts_tensor[:, 1] *= height
+                valid = torch.norm(pts_tensor, dim=-1) > 0.5
+                if valid.sum().item() >= 2:
+                    return pts_tensor[valid]
+    return None
+
+
+def _face_mask_from_keypoints(keypoints: Optional[torch.Tensor], height: int, width: int, expand_px: int = 0) -> torch.Tensor:
+    """Create a binary face mask from keypoints using convex hull."""
+    import numpy as np
+
+    mask = torch.zeros(height, width, dtype=torch.float32)
+    if keypoints is None or int(keypoints.shape[0]) < 3:
+        return mask
+
+    pts = keypoints.detach().cpu().numpy().astype(np.float32)
+    valid = np.linalg.norm(pts, axis=-1) > 0.5
+    pts = pts[valid]
+    if pts.shape[0] < 3:
+        return mask
+
+    try:
+        import cv2
+        hull = cv2.convexHull(pts)
+        hull_np = hull.reshape(-1, 2).astype(np.int32)
+        mask_np = np.zeros((height, width), dtype=np.uint8)
+        cv2.fillConvexPoly(mask_np, hull_np, 1)
+        if expand_px > 0:
+            kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (expand_px * 2 + 1, expand_px * 2 + 1))
+            mask_np = cv2.dilate(mask_np, kernel)
+        mask = torch.from_numpy(mask_np.astype(np.float32))
+    except ImportError:
+        from matplotlib.path import Path
+        hull = _convex_hull_simple(pts)
+        if hull is not None and len(hull) >= 3:
+            y, x = np.mgrid[0:height, 0:width]
+            points = np.column_stack([x.ravel(), y.ravel()])
+            path = Path(hull)
+            mask_np = path.contains_points(points).reshape(height, width)
+            mask = torch.from_numpy(mask_np.astype(np.float32))
+    return mask
+
+
+def _convex_hull_simple(points: np.ndarray) -> Optional[np.ndarray]:
+    """Andrew's monotone chain convex hull. Returns hull points or None."""
+    if points is None or len(points) < 3:
+        return None
+    pts = np.array(points, dtype=np.float32)
+    pts = pts[np.lexsort((pts[:, 1], pts[:, 0]))]
+    def cross(o, a, b):
+        return (a[0] - o[0]) * (b[1] - o[1]) - (a[1] - o[1]) * (b[0] - o[0])
+    lower = []
+    for p in pts:
+        while len(lower) >= 2 and cross(lower[-2], lower[-1], p) <= 0:
+            lower.pop()
+        lower.append(p)
+    upper = []
+    for p in reversed(pts):
+        while len(upper) >= 2 and cross(upper[-2], upper[-1], p) <= 0:
+            upper.pop()
+        upper.append(p)
+    hull = np.array(lower[:-1] + upper[:-1], dtype=np.float32)
+    return hull if len(hull) >= 3 else None
+
+
 def _image_batch_frame_to_rgb_uint8(image: torch.Tensor, index: int, name: str) -> Any:
     if not isinstance(image, torch.Tensor) or image.ndim != 4:
         raise ValueError(f"{name} must be a ComfyUI IMAGE tensor.")
@@ -3661,6 +3780,157 @@ class SCAIL2HeadTrackCrop:
         return (face_crop_video_out, crop_masks_out, json.dumps(manifest, indent=2), debug_preview_out)
 
 
+class SCAIL2PoseFaceCrop:
+    """Crop face region from video using DWPose keypoints instead of SAM3."""
+
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "full_body_video": ("IMAGE",),
+                "dw_poses": ("DWPOSES",),
+                "crop_padding_ratio": ("FLOAT", {"default": 0.3, "min": 0.0, "max": 3.0, "step": 0.05, "tooltip": "Padding ratio around the face bbox to determine crop size"}),
+                "square_align": ("INT", {"default": 32, "min": 1, "max": 256, "step": 1}),
+                "temporal_smoothing": ("FLOAT", {"default": 0.3, "min": 0.0, "max": 0.98, "step": 0.05, "tooltip": "EMA smoothing factor for bbox temporal stability"}),
+                "mask_expand_px": ("INT", {"default": 8, "min": 0, "max": 128, "step": 1}),
+                "mask_blur_px": ("INT", {"default": 4, "min": 0, "max": 64, "step": 1}),
+                "crop_mode": (["center_follow", "fixed_canvas"], {"default": "center_follow"}),
+                "center_y_offset_ratio": ("FLOAT", {"default": -0.1, "min": -0.5, "max": 0.5, "step": 0.05, "tooltip": "Shift crop center vertically, relative to crop size"}),
+                "center_x_offset_ratio": ("FLOAT", {"default": 0.0, "min": -0.5, "max": 0.5, "step": 0.05, "tooltip": "Shift crop center horizontally, relative to crop size"}),
+                "person_index": ("INT", {"default": 0, "min": 0, "max": 10, "step": 1, "tooltip": "Which person's pose to use"}),
+            },
+        }
+
+    RETURN_TYPES = ("IMAGE", "MASK", "STRING", "IMAGE")
+    RETURN_NAMES = ("face_crop_video", "crop_masks", "crop_manifest", "debug_preview")
+    FUNCTION = "crop"
+    CATEGORY = f"{CATEGORY}/Face Detail"
+
+    @classmethod
+    def IS_CHANGED(cls, **kwargs):
+        fingerprint_inputs: dict[str, Any] = {}
+        for key in sorted(kwargs):
+            value = kwargs[key]
+            fingerprint_inputs[key] = value if isinstance(value, (str, int, float, bool)) or value is None else type(value).__name__
+        return _stable_fingerprint(fingerprint_inputs)
+
+    def crop(self, full_body_video, dw_poses, crop_padding_ratio, square_align, temporal_smoothing, mask_expand_px, mask_blur_px, crop_mode="center_follow", center_y_offset_ratio=-0.1, center_x_offset_ratio=0.0, person_index=0):
+        if not isinstance(full_body_video, torch.Tensor) or full_body_video.ndim != 4:
+            raise ValueError("full_body_video must be a ComfyUI IMAGE tensor.")
+        use_gpu = torch.cuda.is_available()
+        if use_gpu:
+            video = full_body_video.detach().to("cuda", non_blocking=True).float().clamp(0, 1).contiguous()
+        else:
+            video = full_body_video.detach().cpu().float().clamp(0, 1).contiguous()
+        frame_count, height, width, _channels = video.shape
+
+        # Build per-frame face mask from DWPose keypoints
+        masks_list = []
+        raw_bboxes = []
+        for index in range(int(frame_count)):
+            kpts = _extract_face_keypoints_from_dwposes(dw_poses, index, person_index=int(person_index), width=int(width), height=int(height))
+            mask = _face_mask_from_keypoints(kpts, int(height), int(width), expand_px=int(mask_expand_px))
+            masks_list.append(mask)
+            bbox = _bbox_from_mask_frame(mask)
+            raw_bboxes.append(bbox)
+
+        masks = torch.stack(masks_list, dim=0).contiguous()
+        if use_gpu:
+            masks = masks.to("cuda", non_blocking=True)
+        masks = _binary_mask_morph(masks, expand_px=int(mask_expand_px), blur_px=int(mask_blur_px))
+        if use_gpu and masks.device.type == "cuda":
+            raw_bboxes = _bbox_from_mask_batch(masks)
+        else:
+            raw_bboxes = [_bbox_from_mask_frame(masks[index]) for index in range(int(frame_count))]
+        filled_bboxes = _interpolate_missing_bboxes(raw_bboxes)
+        smoothed = _smooth_bboxes(filled_bboxes, int(width), int(height), float(temporal_smoothing))
+
+        # Calculate fixed_crop_size BEFORE shifting center
+        first_square_bbox = _square_bbox_from_bbox(smoothed[0], int(width), int(height), float(crop_padding_ratio), int(square_align))
+        fixed_crop_size = int(first_square_bbox[2] - first_square_bbox[0])
+
+        # Shift center using fixed_crop_size as offset base (bug fix)
+        x_off = float(center_x_offset_ratio)
+        y_off = float(center_y_offset_ratio)
+        def _shift_center(bbox):
+            x0, y0, x1, y1 = bbox
+            bw = max(1, x1 - x0)
+            bh = max(1, y1 - y0)
+            cx = (x0 + x1) / 2.0 + x_off * fixed_crop_size
+            cy = (y0 + y1) / 2.0 + y_off * fixed_crop_size
+            new_x0 = int(cx - bw / 2.0)
+            new_y0 = int(cy - bh / 2.0)
+            return _clamp_bbox((new_x0, new_y0, new_x0 + bw, new_y0 + bh), int(width), int(height))
+        smoothed = [_shift_center(b) for b in smoothed]
+
+        normalized_crop_mode = str(crop_mode or "center_follow").strip() or "center_follow"
+        if normalized_crop_mode not in {"center_follow", "fixed_canvas"}:
+            normalized_crop_mode = "center_follow"
+
+        if normalized_crop_mode == "fixed_canvas":
+            canvas_source_bbox = _union_bbox_from_bboxes(filled_bboxes, int(width), int(height))
+            canvas_bbox = _square_bbox_from_bbox(canvas_source_bbox, int(width), int(height), float(crop_padding_ratio), int(square_align))
+            fixed_crop_size = int(canvas_bbox[2] - canvas_bbox[0])
+            square_bboxes = [canvas_bbox for _index in range(int(frame_count))]
+            bbox_strategy = "fixed_canvas_union_from_mask_bboxes"
+            fixed_crop_anchor_frame = None
+        else:
+            # Recalculate first_square_bbox with shifted smoothed[0]
+            first_square_bbox = _square_bbox_from_bbox(smoothed[0], int(width), int(height), float(crop_padding_ratio), int(square_align))
+            fixed_crop_size = int(first_square_bbox[2] - first_square_bbox[0])
+            square_bboxes = [_fixed_square_bbox_from_bbox(bbox, int(width), int(height), fixed_crop_size) for bbox in smoothed]
+            canvas_source_bbox = smoothed[0]
+            bbox_strategy = "first_frame_fixed_square_from_mask_bbox"
+            fixed_crop_anchor_frame = 0
+
+        face_crop_video, crop_masks, frames = _crop_video_by_manifest(video, masks, square_bboxes)
+        for index, (frame, mask_bbox, tracking_bbox) in enumerate(zip(frames, filled_bboxes, smoothed)):
+            frame["mask_bbox"] = [int(value) for value in mask_bbox]
+            frame["tracking_bbox"] = [int(value) for value in tracking_bbox]
+            if raw_bboxes[index] is not None:
+                frame["detected_mask_bbox"] = [int(value) for value in raw_bboxes[index]]
+
+        manifest = {
+            "version": 1,
+            "source_shape": _shape(video),
+            "crop_shape": _shape(face_crop_video),
+            "mask_source": {"source": "dwpose_keypoints"},
+            "crop_mode": normalized_crop_mode,
+            "crop_padding_ratio": float(crop_padding_ratio),
+            "square_align": int(square_align),
+            "crop_size_aligned": bool(int(fixed_crop_size) % max(1, int(square_align)) == 0),
+            "fixed_crop_size": int(fixed_crop_size),
+            "fixed_crop_anchor_frame": fixed_crop_anchor_frame,
+            "canvas_source_bbox": [int(value) for value in canvas_source_bbox],
+            "canvas_bbox_source_count": int(len(filled_bboxes)),
+            "canvas_bbox_filtered_count": 0,
+            "temporal_smoothing": float(temporal_smoothing),
+            "bbox_strategy": bbox_strategy,
+            "crop_bbox_field": "bbox",
+            "mask_bbox_field": "mask_bbox",
+            "tracking_bbox_field": "tracking_bbox",
+            "detected_mask_bbox_field": "detected_mask_bbox",
+            "mask_handling": "DWPose keypoints convex hull mask",
+            "mask_expand_px": int(mask_expand_px),
+            "mask_blur_px": int(mask_blur_px),
+            "center_x_offset_ratio": float(center_x_offset_ratio),
+            "center_y_offset_ratio": float(center_y_offset_ratio),
+            "missing_mask_frames": [int(index) for index, bbox in enumerate(raw_bboxes) if bbox is None],
+            "frames": frames,
+        }
+        debug_preview = _draw_manifest_debug(video, frames)
+
+        face_crop_video_out = face_crop_video.detach().cpu().contiguous() if face_crop_video.device.type == "cuda" else face_crop_video
+        crop_masks_out = crop_masks.detach().cpu().contiguous() if crop_masks.device.type == "cuda" else crop_masks
+        debug_preview_out = debug_preview.detach().cpu().contiguous() if debug_preview.device.type == "cuda" else debug_preview
+
+        if use_gpu:
+            del video, masks, face_crop_video, crop_masks, debug_preview
+            torch.cuda.empty_cache()
+
+        return (face_crop_video_out, crop_masks_out, json.dumps(manifest, indent=2), debug_preview_out)
+
+
 class SCAIL2AlignReferenceFaceToCrop:
     @classmethod
     def INPUT_TYPES(cls):
@@ -4094,6 +4364,7 @@ NODE_CLASS_MAPPINGS = {
     "SCAIL2ScheduledLongVideo": SCAIL2ScheduledLongVideo,
     "SCAIL2ScheduledLongVideoWithSAM": SCAIL2ScheduledLongVideoWithSAM,
     "SCAIL2HeadTrackCrop": SCAIL2HeadTrackCrop,
+    "SCAIL2PoseFaceCrop": SCAIL2PoseFaceCrop,
     "SCAIL2AlignReferenceFaceToCrop": SCAIL2AlignReferenceFaceToCrop,
     "SCAIL2FaceCompositeBack": SCAIL2FaceCompositeBack,
 }
@@ -4107,6 +4378,7 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "SCAIL2ScheduledLongVideo": "SCAIL-2 Scheduled Long Video",
     "SCAIL2ScheduledLongVideoWithSAM": "SCAIL-2 Scheduled Long Video (Internal SAM)",
     "SCAIL2HeadTrackCrop": "SCAIL-2 Head Track Crop",
+    "SCAIL2PoseFaceCrop": "SCAIL-2 Pose Face Crop (DWPose)",
     "SCAIL2AlignReferenceFaceToCrop": "SCAIL-2 Align Reference Face To Crop",
     "SCAIL2FaceCompositeBack": "SCAIL-2 Face Composite Back",
 }
