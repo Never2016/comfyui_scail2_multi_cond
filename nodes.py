@@ -1253,10 +1253,13 @@ def _match_chunk_color_like_original(
     return corrected, fallback
 
 
-def _normalize_video_mask(mask: torch.Tensor, frame_count: int, height: int, width: int, name: str = "mask") -> torch.Tensor:
+def _normalize_video_mask(mask: torch.Tensor, frame_count: int, height: int, width: int, name: str = "mask", target_device: Optional[str] = None) -> torch.Tensor:
     if not isinstance(mask, torch.Tensor):
         raise ValueError(f"{name} must be a ComfyUI MASK tensor.")
-    value = mask.detach().cpu().float()
+    if target_device is not None and torch.cuda.is_available():
+        value = mask.detach().to(target_device, non_blocking=True).float()
+    else:
+        value = mask.detach().cpu().float()
     if value.ndim == 4:
         value = value.amax(dim=-1)
     if value.ndim != 3:
@@ -1325,6 +1328,27 @@ def _bbox_from_mask_frame(mask: torch.Tensor) -> Optional[tuple[int, int, int, i
     x0 = int(coords[:, 1].min().item())
     x1 = int(coords[:, 1].max().item()) + 1
     return x0, y0, x1, y1
+
+
+def _bbox_from_mask_batch(mask: torch.Tensor) -> list[Optional[tuple[int, int, int, int]]]:
+    """Compute bboxes for all frames in a [B,H,W] mask tensor using GPU batch operations."""
+    if mask.ndim != 3:
+        raise ValueError("mask must have shape [B,H,W].")
+    batch_size = int(mask.shape[0])
+    binary = (mask > 0.05).float()
+    result: list[Optional[tuple[int, int, int, int]]] = []
+    for b in range(batch_size):
+        frame = binary[b]
+        if frame.sum().item() <= 0:
+            result.append(None)
+            continue
+        nonzero = torch.nonzero(frame, as_tuple=False)
+        y0 = int(nonzero[:, 0].min().item())
+        y1 = int(nonzero[:, 0].max().item()) + 1
+        x0 = int(nonzero[:, 1].min().item())
+        x1 = int(nonzero[:, 1].max().item()) + 1
+        result.append((x0, y0, x1, y1))
+    return result
 
 
 def _largest_component_mask_numpy(binary):
@@ -1411,9 +1435,83 @@ def _largest_component_mask_numpy(binary):
     }
 
 
+def _keep_largest_mask_components_batch_gpu(mask: torch.Tensor) -> tuple[torch.Tensor, dict[str, Any]]:
+    """GPU-batch version: keeps mask on GPU, uses cv2 per-frame for connected components."""
+    import numpy as np
+    value = mask.detach().float().clamp(0, 1)
+    if value.ndim != 3:
+        raise ValueError("mask must have shape [B,H,W].")
+    batch_size, height, width = value.shape
+
+    binary = (value > 0.05).float()
+    total_area = int(binary.sum().item())
+    if total_area == 0:
+        return torch.zeros_like(value), {
+            "frames": int(batch_size),
+            "frames_with_components": 0,
+            "frames_with_removed_components": 0,
+            "max_components": 0,
+            "removed_pixels_total": 0,
+            "largest_pixels_min": 0,
+            "largest_pixels_max": 0,
+            "sample_removed_frames": [],
+            "method": "gpu_batch_no_components",
+        }
+
+    kept = torch.zeros_like(binary)
+    frame_stats = []
+    removed_total = 0
+
+    for b in range(batch_size):
+        frame_binary = binary[b]
+        if frame_binary.sum().item() <= 0:
+            frame_stats.append({"frame": b, "components": 0, "largest_area": 0, "removed_area": 0})
+            continue
+        try:
+            import cv2
+            frame_np = frame_binary.cpu().numpy().astype(np.uint8)
+            component_count, labels, stats_cv, _centroids = cv2.connectedComponentsWithStats(frame_np, connectivity=8)
+            if component_count <= 1:
+                kept[b] = frame_binary
+                frame_stats.append({"frame": b, "components": 1, "largest_area": int(frame_binary.sum().item()), "removed_area": 0})
+                continue
+            areas = stats_cv[1:, cv2.CC_STAT_AREA]
+            largest_label = int(np.argmax(areas)) + 1
+            largest_area = int(areas[largest_label - 1])
+            total_frame_area = int(frame_binary.sum().item())
+            removed = max(0, total_frame_area - largest_area)
+            keep_mask = torch.from_numpy(labels == largest_label).to(device=value.device, dtype=value.dtype)
+            kept[b] = keep_mask.float() * frame_binary
+            removed_total += removed
+            frame_stats.append({"frame": b, "components": component_count - 1, "largest_area": largest_area, "removed_area": removed})
+        except Exception:
+            kept[b] = frame_binary
+            frame_stats.append({"frame": b, "components": 1, "largest_area": int(frame_binary.sum().item()), "removed_area": 0})
+
+    frames_with_components = [item for item in frame_stats if int(item["components"]) > 0]
+    frames_with_removed = [item for item in frame_stats if int(item["removed_area"]) > 0]
+    largest_areas = [int(item["largest_area"]) for item in frames_with_components]
+
+    return kept.contiguous(), {
+        "frames": int(batch_size),
+        "frames_with_components": int(len(frames_with_components)),
+        "frames_with_removed_components": int(len(frames_with_removed)),
+        "max_components": max((int(item["components"]) for item in frame_stats), default=0),
+        "removed_pixels_total": int(removed_total),
+        "largest_pixels_min": int(min(largest_areas)) if largest_areas else 0,
+        "largest_pixels_max": int(max(largest_areas)) if largest_areas else 0,
+        "sample_removed_frames": frames_with_removed[:12],
+        "method": "gpu_batch_cv2_per_frame",
+    }
+
+
 def _keep_largest_mask_components(mask: torch.Tensor) -> tuple[torch.Tensor, dict[str, Any]]:
     import numpy as np
 
+    if torch.cuda.is_available() and mask.device.type == "cuda":
+        return _keep_largest_mask_components_batch_gpu(mask)
+
+    original_device = mask.device
     value = mask.detach().cpu().float().clamp(0, 1)
     if value.ndim != 3:
         raise ValueError("mask must have shape [B,H,W].")
@@ -1440,7 +1538,10 @@ def _keep_largest_mask_components(mask: torch.Tensor) -> tuple[torch.Tensor, dic
         "largest_pixels_max": int(max(largest_areas)) if largest_areas else 0,
         "sample_removed_frames": frames_with_removed[:12],
     }
-    return torch.stack(kept_frames, dim=0).contiguous(), summary
+    result = torch.stack(kept_frames, dim=0).contiguous()
+    if original_device.type == "cuda":
+        result = result.to(original_device, non_blocking=True)
+    return result, summary
 
 
 def _image_batch_frame_to_rgb_uint8(image: torch.Tensor, index: int, name: str) -> Any:
@@ -1987,8 +2088,8 @@ def _crop_video_by_manifest(
             raise ValueError("all crop manifest bboxes must have the same fixed square size.")
         crop = video[index : index + 1, y0:y1, x0:x1, :]
         crop_mask = masks[index : index + 1, y0:y1, x0:x1]
-        crops.append(crop.cpu())
-        crop_masks.append(crop_mask.cpu())
+        crops.append(crop)
+        crop_masks.append(crop_mask)
         frames.append(
             {
                 "frame": int(index),
@@ -2036,14 +2137,14 @@ def _draw_manifest_debug(video: torch.Tensor, frames: list[dict[str, Any]], max_
     count = min(int(max_frames), int(video.shape[0]), len(frames))
     previews: list[torch.Tensor] = []
     for index in range(count):
-        preview = video[index : index + 1, :, :, :3].detach().cpu().clone()
+        preview = video[index : index + 1, :, :, :3].detach().clone()
         bbox = frames[index].get(
             "crop_to_canvas_bbox",
             frames[index].get("bbox", [0, 0, int(video.shape[2]), int(video.shape[1])]),
         )
         _draw_rect(preview, tuple(int(value) for value in bbox), (0.1, 0.9, 0.25))
         previews.append(preview)
-    return torch.cat(previews, dim=0).contiguous() if previews else video[:1, :, :, :3].detach().cpu().contiguous()
+    return torch.cat(previews, dim=0).contiguous() if previews else video[:1, :, :, :3].detach().contiguous()
 
 
 class SCAIL2SegmentPlanner:
@@ -3420,11 +3521,15 @@ class SCAIL2HeadTrackCrop:
     ):
         if not isinstance(full_body_video, torch.Tensor) or full_body_video.ndim != 4:
             raise ValueError("full_body_video must be a ComfyUI IMAGE tensor.")
-        video = full_body_video.detach().cpu().float().clamp(0, 1).contiguous()
+        use_gpu = torch.cuda.is_available()
+        if use_gpu:
+            video = full_body_video.detach().to("cuda", non_blocking=True).float().clamp(0, 1).contiguous()
+        else:
+            video = full_body_video.detach().cpu().float().clamp(0, 1).contiguous()
         frame_count, height, width, _channels = video.shape
         mask_source = {"source": "head_masks"}
         if head_masks is not None:
-            masks = _normalize_video_mask(head_masks, int(frame_count), int(height), int(width), name="head_masks")
+            masks = _normalize_video_mask(head_masks, int(frame_count), int(height), int(width), name="head_masks", target_device="cuda" if use_gpu else "cpu")
         elif sam_model is not None and head_conditioning is not None:
             track_data = _run_sam3_track(
                 video,
@@ -3467,9 +3572,14 @@ class SCAIL2HeadTrackCrop:
         component_summary: Optional[dict[str, Any]] = None
         if normalized_mask_component_mode == "largest":
             masks, component_summary = _keep_largest_mask_components(masks)
+        if use_gpu and masks.device.type != "cuda":
+            masks = masks.to("cuda", non_blocking=True)
 
         masks = _binary_mask_morph(masks, expand_px=int(mask_expand_px), blur_px=int(mask_blur_px))
-        raw_bboxes = [_bbox_from_mask_frame(masks[index]) for index in range(int(frame_count))]
+        if use_gpu and masks.device.type == "cuda":
+            raw_bboxes = _bbox_from_mask_batch(masks)
+        else:
+            raw_bboxes = [_bbox_from_mask_frame(masks[index]) for index in range(int(frame_count))]
         filled_bboxes = _interpolate_missing_bboxes(raw_bboxes)
         smoothed = _smooth_bboxes(filled_bboxes, int(width), int(height), float(temporal_smoothing))
         normalized_crop_mode = str(crop_mode or "center_follow").strip() or "center_follow"
@@ -3540,7 +3650,15 @@ class SCAIL2HeadTrackCrop:
             "frames": frames,
         }
         debug_preview = _draw_manifest_debug(video, frames)
-        return (face_crop_video, crop_masks, json.dumps(manifest, indent=2), debug_preview)
+        face_crop_video_out = face_crop_video.detach().cpu().contiguous() if face_crop_video.device.type == "cuda" else face_crop_video
+        crop_masks_out = crop_masks.detach().cpu().contiguous() if crop_masks.device.type == "cuda" else crop_masks
+        debug_preview_out = debug_preview.detach().cpu().contiguous() if debug_preview.device.type == "cuda" else debug_preview
+
+        if use_gpu:
+            del video, masks, face_crop_video, crop_masks, debug_preview
+            torch.cuda.empty_cache()
+
+        return (face_crop_video_out, crop_masks_out, json.dumps(manifest, indent=2), debug_preview_out)
 
 
 class SCAIL2AlignReferenceFaceToCrop:
@@ -3806,6 +3924,10 @@ class SCAIL2FaceCompositeBack:
             crop_masks = crop_masks[:frame_count] if mask_frame_count > 1 else crop_masks
         full = full_body_video[:frame_count].detach().cpu().float().clamp(0, 1).contiguous()
         refined = refined_face_video[:frame_count].detach().cpu().float().clamp(0, 1).contiguous()
+        use_gpu = torch.cuda.is_available()
+        if use_gpu:
+            full = full.to("cuda", non_blocking=True)
+            refined = refined.to("cuda", non_blocking=True)
         first_bbox = frames_manifest[0].get("crop_to_canvas_bbox", frames_manifest[0].get("bbox"))
         if not isinstance(first_bbox, list) or len(first_bbox) != 4:
             raise ValueError("crop_manifest frame 0 is missing crop_to_canvas_bbox/bbox.")
@@ -3813,7 +3935,7 @@ class SCAIL2FaceCompositeBack:
         fx0, fy0, fx1, fy1 = _clamp_bbox((fx0, fy0, fx1, fy1), int(full.shape[2]), int(full.shape[1]))
         crop_canvas_h = max(1, int(fy1 - fy0))
         crop_canvas_w = max(1, int(fx1 - fx0))
-        masks = _normalize_video_mask(crop_masks, frame_count, crop_canvas_h, crop_canvas_w, name="crop_masks")
+        masks = _normalize_video_mask(crop_masks, frame_count, crop_canvas_h, crop_canvas_w, name="crop_masks", target_device="cuda" if use_gpu else "cpu")
         masks = _binary_mask_morph(
             masks,
             expand_px=int(stitch_mask_expand_px),
@@ -3896,7 +4018,12 @@ class SCAIL2FaceCompositeBack:
             "color_match_method": str(color_match_method) if bool(color_correction) else "none",
             "sample_color_events": color_events,
         }
-        return (output.contiguous().clamp(0, 1), json.dumps(summary, indent=2), debug_preview)
+        output_out = output.detach().cpu().contiguous().clamp(0, 1) if output.device.type == "cuda" else output.contiguous().clamp(0, 1)
+        debug_preview_out = debug_preview.detach().cpu().contiguous() if debug_preview.device.type == "cuda" else debug_preview
+        if use_gpu:
+            del full, refined, output, debug_preview
+            torch.cuda.empty_cache()
+        return (output_out, json.dumps(summary, indent=2), debug_preview_out)
 
 
 class SCAIL2KeyframeMatrixViewer:
