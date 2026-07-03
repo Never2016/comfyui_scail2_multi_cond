@@ -2130,7 +2130,22 @@ def _local_mean_std_color_match(source: torch.Tensor, target: torch.Tensor, mask
     shift = (dst_mean - src_mean * scale).clamp(-0.12, 0.12)
     corrected = source.clone()
     corrected[:, :, :, :3] = (src * scale + shift).clamp(0, 1).to(dtype=source.dtype)
-    return corrected, {"method": "local_mean_std", "applied": True}
+    return corrected, {"method": "local_mean_std", "applied": True, "scale": scale.detach().cpu(), "shift": shift.detach().cpu()}
+
+
+def _ema_smooth_coefficients(scales: list[torch.Tensor], shifts: list[torch.Tensor], alpha: float = 0.7) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
+    """Smooth scale/shift coefficients across frames using EMA to reduce per-frame flicker."""
+    if not scales or not shifts:
+        return scales, shifts
+    alpha = max(0.0, min(0.98, float(alpha)))
+    smoothed_scales = [scales[0]]
+    smoothed_shifts = [shifts[0]]
+    for i in range(1, len(scales)):
+        s = scales[i] * (1.0 - alpha) + smoothed_scales[-1] * alpha
+        t = shifts[i] * (1.0 - alpha) + smoothed_shifts[-1] * alpha
+        smoothed_scales.append(s)
+        smoothed_shifts.append(t)
+    return smoothed_scales, smoothed_shifts
 
 
 def _draw_manifest_debug(video: torch.Tensor, frames: list[dict[str, Any]], max_frames: int = 12) -> torch.Tensor:
@@ -3850,7 +3865,9 @@ class SCAIL2FaceCompositeBack:
                 "feather_px": ("INT", {"default": 8, "min": 0, "max": 128, "step": 1}),
                 "mask_contract_px": ("INT", {"default": 0, "min": 0, "max": 128, "step": 1}),
                 "color_correction": ("BOOLEAN", {"default": True}),
-                "color_match_method": (["local_mean_std", "none"], {"default": "local_mean_std"}),
+                "color_match_method": (["local_mean_std", "temporal_smooth", "none"], {"default": "temporal_smooth", "tooltip": "Color matching method: local_mean_std (per-frame), temporal_smooth (EMA-smoothed coefficients across frames)"}),
+                "color_strength": ("FLOAT", {"default": 1.0, "min": 0.0, "max": 1.0, "step": 0.05, "tooltip": "Strength of color correction (0=disabled, 1=full)"}),
+                "temporal_smooth_alpha": ("FLOAT", {"default": 0.7, "min": 0.0, "max": 0.98, "step": 0.05, "tooltip": "EMA smoothing factor for temporal_smooth method (higher=smoother but more lag)"}),
                 "face_fit_mode": (["center_crop", "pad", "stretch"], {"default": "center_crop"}),
                 "frame_mismatch_mode": (["trim_to_shortest", "error"], {"default": "trim_to_shortest"}),
                 "stitch_mask_expand_px": ("INT", {"default": 0, "min": 0, "max": 128, "step": 1}),
@@ -3883,6 +3900,8 @@ class SCAIL2FaceCompositeBack:
         mask_contract_px: int,
         color_correction: bool,
         color_match_method: str,
+        color_strength: float = 1.0,
+        temporal_smooth_alpha: float = 0.7,
         face_fit_mode: str = "center_crop",
         frame_mismatch_mode: str = "trim_to_shortest",
         stitch_mask_expand_px: int = 0,
@@ -3950,6 +3969,38 @@ class SCAIL2FaceCompositeBack:
             normalized_stitch_mask_resize_mode = "bilinear"
         output = full.clone()
         color_events: list[dict[str, Any]] = []
+        # Pre-compute color match coefficients for temporal_smooth
+        temporal_scales: list[torch.Tensor] = []
+        temporal_shifts: list[torch.Tensor] = []
+        if bool(color_correction) and str(color_match_method) == "temporal_smooth":
+            for index in range(frame_count):
+                item = frames_manifest[index]
+                bbox = item.get("crop_to_canvas_bbox", item.get("bbox"))
+                x0, y0, x1, y1 = [int(value) for value in bbox]
+                x0, y0, x1, y1 = _offset_bbox_within_bounds(
+                    (x0, y0, x1, y1),
+                    int(full.shape[2]), int(full.shape[1]),
+                    int(stitch_offset_x_px), int(stitch_offset_y_px),
+                )
+                target_h = max(1, y1 - y0)
+                target_w = max(1, x1 - x0)
+                face_pre = _fit_image_to_size(
+                    refined[index : index + 1, :, :, :3],
+                    target_h, target_w,
+                    fit_mode=normalized_face_fit_mode, mode="bilinear",
+                )
+                mask_pre = masks[index : index + 1].unsqueeze(-1)
+                if int(mask_pre.shape[1]) != target_h or int(mask_pre.shape[2]) != target_w:
+                    mask_pre = _resize_image_tensor_like(
+                        mask_pre, torch.empty((1, target_h, target_w, 1)),
+                        mode=normalized_stitch_mask_resize_mode,
+                    )
+                mask_pre = mask_pre.clamp(0, 1)
+                target_pre = output[index : index + 1, y0:y1, x0:x1, :3]
+                _, info = _local_mean_std_color_match(face_pre, target_pre, mask_pre)
+                temporal_scales.append(info.get("scale", torch.ones(1, 1, 1, 3)))
+                temporal_shifts.append(info.get("shift", torch.zeros(1, 1, 1, 3)))
+            temporal_scales, temporal_shifts = _ema_smooth_coefficients(temporal_scales, temporal_shifts, float(temporal_smooth_alpha))
         for index, item in enumerate(frames_manifest):
             bbox = item.get("crop_to_canvas_bbox", item.get("bbox"))
             if not isinstance(bbox, list) or len(bbox) != 4:
@@ -3980,8 +4031,21 @@ class SCAIL2FaceCompositeBack:
                 )
             mask = mask.clamp(0, 1)
             target = output[index : index + 1, y0:y1, x0:x1, :3]
-            if bool(color_correction) and str(color_match_method) == "local_mean_std":
-                face, color_info = _local_mean_std_color_match(face, target, mask)
+            if bool(color_correction) and str(color_match_method) != "none" and float(color_strength) > 0.0:
+                if str(color_match_method) == "temporal_smooth" and index < len(temporal_scales):
+                    s = temporal_scales[index].to(face.device, dtype=face.dtype)
+                    t = temporal_shifts[index].to(face.device, dtype=face.dtype)
+                    corrected = (face[:, :, :, :3].float() * s + t).clamp(0, 1).to(dtype=face.dtype)
+                    face = torch.lerp(face, corrected, float(color_strength))
+                    color_info = {"method": "temporal_smooth", "applied": True, "alpha": float(temporal_smooth_alpha)}
+                elif str(color_match_method) == "local_mean_std":
+                    corrected, color_info = _local_mean_std_color_match(face, target, mask)
+                    if float(color_strength) < 1.0:
+                        face = torch.lerp(face, corrected, float(color_strength))
+                    else:
+                        face = corrected
+                else:
+                    color_info = {"method": "none", "applied": False}
                 if index < 12:
                     color_events.append({"frame": int(index), **color_info})
             mixed = torch.lerp(target, face[:, :, :, :3], mask).clamp(0, 1)
@@ -4016,6 +4080,8 @@ class SCAIL2FaceCompositeBack:
             "face_fit_mode": normalized_face_fit_mode,
             "color_correction": bool(color_correction),
             "color_match_method": str(color_match_method) if bool(color_correction) else "none",
+            "color_strength": float(color_strength),
+            "temporal_smooth_alpha": float(temporal_smooth_alpha),
             "sample_color_events": color_events,
         }
         output_out = output.detach().cpu().contiguous().clamp(0, 1) if output.device.type == "cuda" else output.contiguous().clamp(0, 1)
